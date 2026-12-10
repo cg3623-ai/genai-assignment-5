@@ -1,11 +1,15 @@
 import random
+import re
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from datasets import load_dataset
+from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 START_DIR = Path(__file__).parent / 'app' / 'gpt2_qa'
+WARMUP_DIR = Path(__file__).parent / 'app' / 'gpt2_warmup'
 OUT_DIR = Path(__file__).parent / 'app' / 'gpt2_rl'
 
 OPENING = 'That is a great question.'
@@ -45,12 +49,122 @@ EVAL_PROMPTS = [
     'How do birds fly?',
 ]
 
-EPOCHS = 60
+WARMUP_EXAMPLES = 80
+WARMUP_EPOCHS = 10
+WARMUP_BATCH_SIZE = 4
+WARMUP_LR = 5e-5
+MAX_LEN = 128
+
+EPOCHS = 30
 PROMPTS_PER_EPOCH = 8
 EPISODES_PER_PROMPT = 6
 MAX_NEW_TOKENS = 28
-LR = 3e-5
+LR = 1e-5
 TEMPERATURE = 1.1
+
+
+def first_answer(answers):
+    if not answers:
+        return None
+    first = answers[0]
+    if isinstance(first, dict):
+        return first.get('answer') or first.get('text')
+    return first
+
+
+def load_warmup_examples(tokenizer):
+    dataset = load_dataset(
+        'parquet',
+        data_files='hf://datasets/berkeley-nest/Nectar@main/data/rlaif.parquet',
+        split='train',
+        streaming=True,
+    )
+    examples = []
+    for row in dataset:
+        question = (row.get('question') or row.get('prompt') or '').strip()
+        if 'Human:' in question:
+            question = question.split('Human:', 1)[1]
+            question = question.split('Assistant:', 1)[0].strip()
+        answer = first_answer(row.get('answers'))
+        if answer is None:
+            continue
+        answer = ' '.join(answer.split())
+        if len(question) < 10 or len(question) > 200:
+            continue
+        if '\n' in question or 'http' in question:
+            continue
+        sentence = re.split(r'(?<=[.!?])\s+', answer)[0].strip()
+        if not sentence.endswith('.'):
+            continue
+        if len(sentence) < 20 or len(sentence) > 45:
+            continue
+        if any(mark in sentence for mark in ('http', '*', '#', ':', ';')):
+            continue
+        wrapped = f'{OPENING} {sentence} {CLOSING}'
+        prompt = f'Question: {question}\nAnswer:'
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)['input_ids']
+        answer_ids = tokenizer(' ' + wrapped, add_special_tokens=False)['input_ids']
+        answer_ids = answer_ids + [tokenizer.eos_token_id]
+        ids = prompt_ids + answer_ids
+        if len(ids) > MAX_LEN:
+            continue
+        labels = [-100] * len(prompt_ids) + answer_ids
+        examples.append((ids, labels))
+        if len(examples) >= WARMUP_EXAMPLES:
+            break
+    return examples
+
+
+class WarmupDataset(Dataset):
+    def __init__(self, examples, pad_id):
+        self.examples = examples
+        self.pad_id = pad_id
+
+    def __len__(self):
+        return len(self.examples)
+
+    def __getitem__(self, idx):
+        return self.examples[idx]
+
+    def collate(self, batch):
+        max_len = max(len(ids) for ids, _ in batch)
+        input_ids = []
+        labels = []
+        attention = []
+        for ids, lab in batch:
+            pad = max_len - len(ids)
+            input_ids.append(ids + [self.pad_id] * pad)
+            labels.append(lab + [-100] * pad)
+            attention.append([1] * len(ids) + [0] * pad)
+        return {
+            'input_ids': torch.tensor(input_ids),
+            'labels': torch.tensor(labels),
+            'attention_mask': torch.tensor(attention),
+        }
+
+
+def warmup(model, tokenizer):
+    examples = load_warmup_examples(tokenizer)
+    print(f'Loaded {len(examples)} warm-up examples', flush=True)
+    dataset = WarmupDataset(examples, tokenizer.pad_token_id)
+    loader = DataLoader(dataset, batch_size=WARMUP_BATCH_SIZE, shuffle=True,
+                        collate_fn=dataset.collate)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=WARMUP_LR)
+    model.train()
+    for epoch in range(WARMUP_EPOCHS):
+        total_loss = 0.0
+        for batch in loader:
+            out = model(**batch)
+            out.loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            total_loss += out.loss.item()
+        print(f'warm-up epoch {epoch} loss {total_loss / len(loader):.4f}',
+              flush=True)
+    WARMUP_DIR.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(WARMUP_DIR)
+    tokenizer.save_pretrained(WARMUP_DIR)
+    print(f'Saved warm-up model to {WARMUP_DIR}', flush=True)
 
 
 def prefix_fraction(text, phrase):
@@ -158,15 +272,20 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(START_DIR)
     tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(START_DIR)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
 
+    before = evaluate(model, tokenizer)
+    print(f'Format compliance before warm-up: {before:.3f}', flush=True)
+
+    warmup(model, tokenizer)
+
+    after_warmup = evaluate(model, tokenizer)
+    print(f'Format compliance after warm-up: {after_warmup:.3f}', flush=True)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
     prompt_ids = {}
     for question in PROMPTS + EVAL_PROMPTS:
         prompt = f'Question: {question}\nAnswer:'
         prompt_ids[question] = tokenizer(prompt, return_tensors='pt')['input_ids']
-
-    before = evaluate(model, tokenizer)
-    print(f'Format compliance before RL: {before:.3f}', flush=True)
 
     model.train()
     for epoch in range(EPOCHS):
