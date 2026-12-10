@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+uv.lock
+data/
+samples/
+app/gpt2_qa/
+app/gpt2_rl/
